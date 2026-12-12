@@ -55,10 +55,13 @@ logs** on the Home Assistant app's Configuration tab.
    the logs.
 2. **Same network?** At home the app finds the Relay over your LAN. Make sure the
    phone is on the same Wi‑Fi (not on guest Wi‑Fi or mobile data).
-3. **Says "unreachable" after a factory reset?** A factory reset gives the Relay
-   a brand‑new identity, which no longer matches what your app remembered — so
-   the app may report it as *unreachable* even though it's fine. Fix it by
-   **removing the Relay in the app and pairing it again** (see below).
+3. **No status after a factory reset?** A factory reset gives the Relay a
+   brand‑new identity, which no longer matches what your app remembered — so
+   the app gets no status from the Relay any more, even though it's fine. The
+   **PoolPilot Relay** page in the app then shows
+   "Status unavailable" (iOS) or
+   "Couldn't reach the relay for a status update." (Android).
+   Fix it by **removing the Relay in the app and pairing it again** (see below).
 
 ## Remote access paused, or the Relay forgot its household
 

@@ -59,11 +59,13 @@ mDNS-Logs** auf dem Konfigurations-Tab der Home-Assistant-App.
 2. **Selbes Netzwerk?** Zu Hause findet die App das Relay über dein LAN. Stelle
    sicher, dass das Telefon im selben WLAN ist (nicht im Gast-WLAN oder auf
    Mobilfunk).
-3. **Meldet „nicht erreichbar“ nach einem Werksreset?** Ein Werksreset gibt dem
-   Relay eine brandneue Identität, die nicht mehr zu dem passt, was sich deine
-   App gemerkt hat — deshalb kann die App es als *nicht erreichbar* melden,
-   obwohl alles in Ordnung ist. Behebung: **das Relay in der App entfernen und
-   erneut koppeln** (siehe unten).
+3. **Kein Status nach einem Werksreset?** Ein Werksreset gibt dem Relay eine
+   brandneue Identität, die nicht mehr zu dem passt, was sich deine App gemerkt
+   hat — deshalb bekommt die App keinen Status mehr vom Relay, obwohl alles in
+   Ordnung ist. Auf der Seite **PoolPilot Relay** der App steht dann
+   „Status nicht verfügbar“ (iOS) bzw.
+   „Der Status des Relays konnte nicht abgerufen werden.“ (Android).
+   Behebung: **das Relay in der App entfernen und erneut koppeln** (siehe unten).
 
 ## Fernzugriff pausiert, oder das Relay hat seinen Haushalt vergessen
 
