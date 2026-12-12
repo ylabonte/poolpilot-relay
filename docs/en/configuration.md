@@ -49,9 +49,9 @@ that line does nothing, with or without the `#`; you can delete it.
 ## Poll interval
 
 The household owner can set how often the Relay reads the controller right in
-the PoolPilot app (**Settings → Relay**), between **3 seconds and 10 minutes**.
-No SSH and no restart needed: the Relay saves the value, uses it from the next
-poll on, and keeps it across restarts and updates.
+the PoolPilot app (**Settings → PoolPilot Relay**), between
+**3 seconds and 10 minutes**. No SSH and no restart needed: the Relay saves the
+value, uses it from the next poll on, and keeps it across restarts and updates.
 
 - **Precedence:** a value set in the app wins over `POLL_INTERVAL`. Until one is
   set, the Relay polls at `POLL_INTERVAL` (or 60 s when that is unset).

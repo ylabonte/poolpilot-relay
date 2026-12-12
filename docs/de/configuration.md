@@ -49,11 +49,11 @@ mehr, die Zeile bewirkt also nichts, mit oder ohne `#`; du kannst sie löschen.
 
 ## Abfrageintervall
 
-Der Eigentümer des Haushalts kann direkt in der PoolPilot-App (**Einstellungen →
-Relay**) festlegen, wie oft das Relay die Steuerung ausliest — zwischen
-**3 Sekunden und 10 Minuten**. Ohne SSH und ohne Neustart: Das Relay speichert
-den Wert, nutzt ihn ab der nächsten Abfrage und behält ihn über Neustarts und
-Updates hinweg.
+Der Eigentümer des Haushalts kann direkt in der PoolPilot-App
+(**Einstellungen → PoolPilot Relay**) festlegen, wie oft das Relay die Steuerung
+ausliest — zwischen **3 Sekunden und 10 Minuten**. Ohne SSH und ohne Neustart:
+Das Relay speichert den Wert, nutzt ihn ab der nächsten Abfrage und behält ihn
+über Neustarts und Updates hinweg.
 
 - **Vorrang:** Ein in der App gesetzter Wert schlägt `POLL_INTERVAL`. Solange
   keiner gesetzt ist, fragt das Relay im Takt von `POLL_INTERVAL` ab (bzw. alle
