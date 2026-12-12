@@ -84,9 +84,12 @@ All state — your pairing, controller registration, and the Relay's TLS identit
   ready to re-pair.
 
 > The TLS identity in `/data` is the pin your paired phones trust. Losing it
-> (uninstalling, or reinstalling without restoring a backup) strands paired
-> phones behind a misleading "unreachable" error until they pair again — that is
-> why this volume matters.
+> (uninstalling, or reinstalling without restoring a backup) leaves paired
+> phones without a status from the Relay until they pair again — the app's
+> **PoolPilot Relay** page then shows
+> "Status unavailable" (iOS) or
+> "Couldn't reach the relay for a status update." (Android).
+> That is why this volume matters.
 
 ## Updating
 

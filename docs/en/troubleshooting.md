@@ -61,6 +61,7 @@ logs** on the Home Assistant app's Configuration tab.
    **PoolPilot Relay** page in the app then shows
    "Status unavailable" (iOS) or
    "Couldn't reach the relay for a status update." (Android).
+   Away from home, the app can't reach your pool through the Relay either.
    Fix it by **removing the Relay in the app and pairing it again** (see below).
 
 ## Remote access paused, or the Relay forgot its household

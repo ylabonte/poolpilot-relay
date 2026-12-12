@@ -65,6 +65,7 @@ mDNS-Logs** auf dem Konfigurations-Tab der Home-Assistant-App.
    Ordnung ist. Auf der Seite **PoolPilot Relay** der App steht dann
    „Status nicht verfügbar“ (iOS) bzw.
    „Der Status des Relays konnte nicht abgerufen werden.“ (Android).
+   Unterwegs erreicht die App deinen Pool über das Relay auch nicht.
    Behebung: **das Relay in der App entfernen und erneut koppeln** (siehe unten).
 
 ## Fernzugriff pausiert, oder das Relay hat seinen Haushalt vergessen
