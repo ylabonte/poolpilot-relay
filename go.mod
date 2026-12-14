@@ -12,7 +12,7 @@ toolchain go1.27.5
 godebug multipathtcp=0
 
 require (
-	aead.dev/minisign v0.3.0
+	aead.dev/minisign v0.4.0
 	github.com/brutella/dnssd v1.2.14
 	github.com/fatedier/frp v0.70.1
 	github.com/mdp/qrterminal/v3 v3.2.1
