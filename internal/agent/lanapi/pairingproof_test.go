@@ -3,6 +3,7 @@ package lanapi
 import (
 	"bytes"
 	"encoding/json"
+	"log"
 	"log/slog"
 	"net/http"
 	"os"
@@ -201,9 +202,16 @@ func TestPairingProofRetryAfterHouseholdCap(t *testing.T) {
 func TestPairingProofIsNeverLoggedOrPersisted(t *testing.T) {
 	buf := &bytes.Buffer{}
 	var mu sync.Mutex
+	// slog.SetDefault also repoints the stdlib log output and clears its flags,
+	// and restoring the built-in default does not undo that: restore both.
 	prev := slog.Default()
+	prevOut, prevFlags := log.Writer(), log.Flags()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(lockedWriter{&mu, buf}, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	t.Cleanup(func() {
+		slog.SetDefault(prev)
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
 
 	f := newFixture(t)
 	if resp, raw := pairRaw(t, f, wire.PairRequest{EnrollmentCode: "GOOD-CODE", DeviceName: "founder", PairingProof: proofA}); resp.StatusCode != http.StatusOK {
