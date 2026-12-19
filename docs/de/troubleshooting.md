@@ -172,7 +172,7 @@ meldet die Entfernung außerdem an die PoolPilot-Cloud. Ist die Cloud in dem
 Moment nicht erreichbar, behält das Relay die Meldung und versucht es bei seinen
 regelmäßigen Kontakten weiter, bis die Cloud sie bestätigt, längstens 30 Tage.
 Ein aktives Abo braucht es dafür nicht. Nur solange der Fernzugriff als
-`suspended: revoked` oder `unknown`
+`suspended: revoked` (PoolPilot hat den Haushalt gesperrt) oder `unknown`
 [pausiert](#fernzugriff-pausiert-oder-das-relay-hat-seinen-haushalt-vergessen),
 hält das Relay die Meldung zurück. Es sendet sie nach dem Ende der Pause,
 innerhalb derselben 30 Tage.
