@@ -156,8 +156,12 @@ can still remove itself. If it is lost, take the owner role back with a
 A removed phone loses access to the Relay at once. The Relay also reports the
 removal to the PoolPilot cloud. If the cloud cannot be reached at that moment,
 the Relay keeps the report and keeps retrying on its regular check-ins until
-the cloud confirms it, for up to 30 days; while the household's subscription is
-inactive, it retries only every few hours.
+the cloud confirms it, for up to 30 days. This does not need an active
+subscription. Only while remote access is
+[paused](#remote-access-paused-or-the-relay-forgot-its-household) as
+`suspended: revoked` (PoolPilot has blocked the household) or `unknown` does
+the Relay hold the report. It sends it once the pause ends, within the same 30
+days.
 
 Operating the pool stays with every household phone: members can use the
 controller's own web interface, including the settings it offers. The owner-only

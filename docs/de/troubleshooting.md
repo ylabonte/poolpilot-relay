@@ -170,8 +170,12 @@ zurück und entferne dann das verlorene Telefon.
 Ein entferntes Telefon verliert den Zugriff auf das Relay sofort. Das Relay
 meldet die Entfernung außerdem an die PoolPilot-Cloud. Ist die Cloud in dem
 Moment nicht erreichbar, behält das Relay die Meldung und versucht es bei seinen
-regelmäßigen Kontakten weiter, bis die Cloud sie bestätigt, längstens 30 Tage;
-solange das Abo des Haushalts nicht aktiv ist, nur alle paar Stunden.
+regelmäßigen Kontakten weiter, bis die Cloud sie bestätigt, längstens 30 Tage.
+Ein aktives Abo braucht es dafür nicht. Nur solange der Fernzugriff als
+`suspended: revoked` (PoolPilot hat den Haushalt gesperrt) oder `unknown`
+[pausiert](#fernzugriff-pausiert-oder-das-relay-hat-seinen-haushalt-vergessen),
+hält das Relay die Meldung zurück. Es sendet sie nach dem Ende der Pause,
+innerhalb derselben 30 Tage.
 
 Den Pool bedienen dürfen alle Telefone des Haushalts: Auch Mitglieder nutzen die
 eigene Weboberfläche der Steuerung samt der Einstellungen, die sie anbietet.
