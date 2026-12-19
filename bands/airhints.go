@@ -35,19 +35,24 @@ var airWords = setOf(
 	"aria", "esterno", "esterna", "fuori",
 	// nb
 	"ute", "utendørs", "utendors", "omgivelse", "omgivelser", "omgivelsene",
+	// nl
+	"buiten", "buitenlucht", "lucht", "omgeving",
 	// pl
 	"powietrze", "powietrza", "zewnętrzna", "zewnętrzny", "zewnętrzne", "zewnątrz", "otoczenie", "otoczenia",
 	// uk
 	"повітря", "зовнішня", "зовнішній", "зовнішнє", "надворі", "навколишнього", "довкілля", "вулиця", "вулиці",
 )
 
-// airStems are the first half of a compound air word (German / Norwegian compounding, plus "airtemp").
+// airStems are the first half of a compound air word (German / Norwegian / Dutch compounding, plus "airtemp").
 var airStems = []string{
-	"außen", "aussen", "luft", "umgebung", "ute", "utendørs", "utendors", "omgivelse", "air", "outdoor",
+	"außen", "aussen", "luft", "umgebung", "ute", "utendørs", "utendors", "omgivelse",
+	"buiten", "lucht", "omgeving", "air", "outdoor",
 }
 
 // airTails are the second half of a compound air word: the measurement or the sensor itself.
-var airTails = []string{"temperatur", "temperature", "temp", "fühler", "føler", "sensor", "luft"}
+var airTails = []string{
+	"temperatur", "temperature", "temperatuur", "temp", "fühler", "føler", "voeler", "sensor", "luft", "lucht",
+}
 
 // waterWords put a name on the water side, whatever air word sits next to them.
 var waterWords = setOf(
@@ -61,6 +66,8 @@ var waterWords = setOf(
 	"piscine", "bassin", "eau",
 	// nb
 	"basseng", "svømmebasseng", "vann",
+	// nl ("water" is listed under en)
+	"zwembad", "zwembadwater", "zwemwater", "badwater",
 	// pl
 	"basen", "basenu", "woda", "wody",
 	// uk
