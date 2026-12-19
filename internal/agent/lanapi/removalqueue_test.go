@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"os"
@@ -189,10 +190,15 @@ func queueTwoRemovalsAndUnpair(t *testing.T, f *fixture) (string, string) {
 func captureLogs() (stop func() string) {
 	buf := &bytes.Buffer{}
 	var mu sync.Mutex
+	// slog.SetDefault also repoints the stdlib log output and clears its flags,
+	// and restoring the built-in default does not undo that: restore both.
 	prev := slog.Default()
+	prevOut, prevFlags := log.Writer(), log.Flags()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(lockedWriter{&mu, buf}, nil)))
 	return func() string {
 		slog.SetDefault(prev)
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
 		mu.Lock()
 		defer mu.Unlock()
 		return buf.String()
