@@ -116,6 +116,21 @@ func TestRedeemSendsAgentID(t *testing.T) {
 	}
 }
 
+// TestRedeemThrottled429IsTransient: the redeem handler sends no 429 itself,
+// so one comes from the per-IP throttle and the code is still unspent.
+// ErrRejected would tell the user their code is dead (410 code_rejected).
+func TestRedeemThrottled429IsTransient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+	}))
+	defer srv.Close()
+	c := New(newStore(t, ""))
+	if _, err := c.Redeem(context.Background(), srv.URL, "AAAA-BBBB", "dev-1"); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("429 must map to ErrUnavailable, got %v", err)
+	}
+}
+
 func TestRedeemErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusGone)

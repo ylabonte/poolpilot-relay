@@ -150,6 +150,10 @@ func (c *Client) Redeem(ctx context.Context, baseURL, code, deviceID string) (Re
 	switch {
 	case status == http.StatusOK:
 		return out, nil
+	case status == http.StatusTooManyRequests:
+		// Only the per-IP throttle produces this here, and the code is still
+		// unspent -- see RotateController for the same reasoning.
+		return RedeemResult{}, fmt.Errorf("%w: redeem HTTP 429", ErrUnavailable)
 	case status >= 400 && status < 500:
 		return RedeemResult{}, fmt.Errorf("%w: redeem HTTP %d", ErrRejected, status)
 	default:
