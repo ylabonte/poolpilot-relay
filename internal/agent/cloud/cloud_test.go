@@ -860,6 +860,89 @@ func TestDrainRetriesADuplicateThatWouldLeaveAFalseAllClear(t *testing.T) {
 	}
 }
 
+// TestDrainWithAHeldAlert: what may and may not wait while the cloud calls a
+// returning alert a duplicate. Each step is raised that many
+// seconds after the start; want is everything the cloud recorded.
+func TestDrainWithAHeldAlert(t *testing.T) {
+	type step struct {
+		after                int
+		severity, transition string
+	}
+	const e, r = wire.TransitionEnter, wire.TransitionRecover
+	held := []step{{0, "warn", e}, {30, "warn", r}, {60, "warn", e}}
+	for name, tc := range map[string]struct {
+		steps []step
+		want  []string
+	}{
+		"a worse alarm does not wait": {append(held[:3:3], step{90, "bad", e}),
+			[]string{"warn/enter", "warn/recover", "bad/enter"}},
+		"a held alarm that is over is not sent": {append(held[:3:3], step{90, "warn", r}),
+			[]string{"warn/enter", "warn/recover"}},
+		"the all-clear of another alarm does not wait": {
+			[]step{{0, "warn", e}, {30, "bad", e}, {60, "warn", e}, {90, "warn", r}},
+			[]string{"warn/enter", "bad/enter", "warn/recover"}},
+		"an alarm back during a held all-clear is not told twice": {
+			[]step{{0, "bad", e}, {30, "bad", r}, {310, "bad", e}, {320, "bad", r}, {325, "bad", e}},
+			[]string{"bad/enter", "bad/recover", "bad/enter"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			now := start
+			c, st, got := recordingCloud(t, &now, nil)
+			for _, s := range tc.steps {
+				now = start.Add(time.Duration(s.after) * time.Second)
+				req := alertOf("g1", "ph", s.transition, now)
+				req.Severity = s.severity
+				if err := c.SendAlert(context.Background(), req); err != nil {
+					t.Fatalf("SendAlert: %v", err)
+				}
+			}
+			var want []string
+			for _, w := range tc.want {
+				want = append(want, "g1/ph/"+w)
+			}
+			if !slices.Equal(*got, want) {
+				t.Errorf("recorded = %v, want %v", *got, want)
+			}
+			if q := st.Get().Outbox; len(q) != 0 {
+				t.Errorf("outbox = %+v, want empty", q)
+			}
+			now = now.Add(10 * time.Minute)
+			_ = c.Drain(context.Background())
+			if !slices.Equal(*got, want) {
+				t.Errorf("recorded later = %v, want %v", *got, want)
+			}
+		})
+	}
+}
+
+// TestDrainReportsANewEpisodeAfterADroppedHeldOne: only the alarm the cloud
+// held may vanish with its all-clear, not a later one queued in an outage.
+func TestDrainReportsANewEpisodeAfterADroppedHeldOne(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	c, st, got := recordingCloud(t, &now, nil)
+	for _, transition := range []string{wire.TransitionEnter, wire.TransitionRecover, wire.TransitionEnter, wire.TransitionRecover} {
+		_ = c.SendAlert(context.Background(), alertOf("g1", "ph", transition, now))
+		now = now.Add(30 * time.Second)
+	}
+	*got = nil
+	now = now.Add(30 * time.Minute)
+	if err := st.Update(func(s *state.State) {
+		s.Outbox = []wire.AlertRequest{
+			alertOf("g1", "ph", wire.TransitionEnter, now.Add(-10*time.Minute)),
+			alertOf("g1", "ph", wire.TransitionRecover, now),
+		}
+	}); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if want := []string{"g1/ph/bad/enter", "g1/ph/bad/recover"}; !slices.Equal(*got, want) {
+		t.Errorf("recorded = %v, want %v", *got, want)
+	}
+}
+
 // TestDrainSettlesADuplicateThatIsTheLastWord: the alarm was told, its
 // all-clear and the next alarm were queued. The all-clear is superseded, and
 // the duplicate alarm is what the person already knows.

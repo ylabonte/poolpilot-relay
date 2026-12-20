@@ -1089,9 +1089,12 @@ func sourceOf(a wire.AlertRequest) alertSource {
 type toldAlert struct {
 	alert wire.AlertRequest
 	at    time.Time
-	// hold keeps the rule's next alert back until at+alertDuplicateWindow: the
-	// cloud called it a duplicate of one sent BEFORE alert.
-	hold bool
+	// held is the rule's alert the cloud called a duplicate although alert says
+	// something else (zero: none). An alert of its transition and severity waits
+	// until at+alertDuplicateWindow. Normally the cloud means one it got BEFORE
+	// alert; after a lost response it can be held itself, which is then told
+	// twice.
+	held wire.AlertRequest
 }
 
 // sameNews reports whether a and b leave the person with the same last word:
@@ -1133,12 +1136,25 @@ func staleAlert(a wire.AlertRequest, now time.Time) bool {
 	return now.Sub(occurred) > alertStaleness
 }
 
+// heldAndOver reports whether q[i] is an alarm the cloud held back whose
+// all-clear is queued behind it, or that all-clear when an all-clear is already
+// the last the person heard. Neither is news any more.
+func (c *Client) heldAndOver(q []wire.AlertRequest, i int) bool {
+	a, last := q[i], c.told[sourceOf(q[i])]
+	if a.Transition == wire.TransitionRecover {
+		return last.alert.Transition == wire.TransitionRecover && slices.Contains(q[:i], last.held)
+	}
+	return a == last.held && slices.ContainsFunc(q[i+1:], func(r wire.AlertRequest) bool {
+		return sourceOf(r) == sourceOf(a) && r.Transition == wire.TransitionRecover
+	})
+}
+
 // trimOutbox drops the queued alerts not worth sending any more and returns
 // what is left.
 func (c *Client) trimOutbox() ([]wire.AlertRequest, error) {
 	now := c.now()
 	drop := func(q []wire.AlertRequest, i int) bool {
-		return supersededAlert(q[i], q[i+1:]) || staleAlert(q[i], now)
+		return supersededAlert(q[i], q[i+1:]) || staleAlert(q[i], now) || c.heldAndOver(q, i)
 	}
 	q := c.store.Get().Outbox
 	dropped := false
@@ -1168,7 +1184,7 @@ func (c *Client) trimOutbox() ([]wire.AlertRequest, error) {
 // nextAlert picks the alert to send: the oldest of the rule that was told
 // least recently (never told first, then queue order). A rule that keeps
 // flapping thus cannot use up the hourly alert budget ahead of the others.
-// Rules on hold are skipped; ok is false when nothing is left to send.
+// A rule whose next alert is held is skipped; ok is false when nothing is left to send.
 func (c *Client) nextAlert(q []wire.AlertRequest) (next wire.AlertRequest, ok bool) {
 	seen := map[alertSource]bool{}
 	var nextAt time.Time
@@ -1179,7 +1195,7 @@ func (c *Client) nextAlert(q []wire.AlertRequest) (next wire.AlertRequest, ok bo
 		}
 		seen[src] = true
 		last := c.told[src]
-		if last.hold && c.now().Before(last.at.Add(alertDuplicateWindow)) {
+		if a.Transition == last.held.Transition && a.Severity == last.held.Severity && c.now().Before(last.at.Add(alertDuplicateWindow)) {
 			continue
 		}
 		if !ok || last.at.Before(nextAt) {
@@ -1199,8 +1215,12 @@ func (c *Client) nextAlert(q []wire.AlertRequest) (next wire.AlertRequest, ok bo
 //     or the same news, so remove. But when the rule's last accepted alert says
 //     something else (alarm, all-clear, alarm again), the person would be left
 //     with that: keep it and send it again once the window has passed. Other
-//     rules go on meanwhile. After a restart the last alert is unknown, and a
-//     duplicate counts as delivered.
+//     rules go on meanwhile. A worse alarm does not wait, and an alarm that
+//     is over by then is dropped (heldAndOver). After a restart the last alert
+//     is unknown, and a duplicate counts as delivered. One gap is left: if the
+//     response to an all-clear is lost and the alarm returns within the window,
+//     the relay takes the duplicate for the alarm it told, and the person is
+//     left with the all-clear until the next reminder.
 //   - any other 429 → keep the queue, send nothing for alertThrottlePause and
 //     return ErrUnavailable: the per-IP throttle and the hourly alert budget
 //     both refuse BEFORE the alert is recorded or pushed, and an unknown or
@@ -1245,7 +1265,7 @@ func (c *Client) Drain(ctx context.Context) error {
 		case duplicate:
 			last, known := c.told[src]
 			if known && !sameNews(last.alert, next) && now.Before(last.at.Add(alertDuplicateWindow)) {
-				last.hold = true
+				last.held = next
 				c.told[src] = last
 				slog.Info("alert kept: the cloud still counts it as a duplicate of an earlier episode", "rule", next.RuleID, "transition", next.Transition)
 				continue

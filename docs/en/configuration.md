@@ -106,7 +106,8 @@ Some background work also runs once per poll, so it waits for the next one too:
 
 - an alert that could not be delivered to the PoolPilot cloud is retried at
   the next poll (if the cloud asked the Relay to slow down, at the first poll
-  after 30 seconds);
+  after 30 seconds); an alarm that returns right after its all-clear can wait
+  up to 5 minutes;
 - a controller change the cloud could not be told about is retried at the
   next poll;
 - a newly added controller shows its first readings after the next poll.
