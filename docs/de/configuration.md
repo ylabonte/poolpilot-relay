@@ -112,7 +112,9 @@ Auch einige Hintergrundaufgaben laufen einmal pro Abfrage und warten daher auf
 die nächste:
 
 - ein Alarm, der nicht an die PoolPilot-Cloud zugestellt werden konnte, wird bei
-  der nächsten Abfrage erneut versucht;
+  der nächsten Abfrage erneut versucht (hat die Cloud das Relay gebremst, bei
+  der ersten Abfrage nach 30 Sekunden); ein Alarm, der direkt nach seiner
+  Entwarnung zurückkehrt, kann bis zu 5 Minuten warten;
 - eine Steuerungsänderung, über die die Cloud nicht informiert werden konnte,
   wird bei der nächsten Abfrage erneut versucht;
 - eine neu hinzugefügte Steuerung zeigt ihre ersten Messwerte nach der nächsten

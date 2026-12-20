@@ -586,6 +586,24 @@ const (
 
 // AlertRequest is POST /alerts (relay bearer auth, like /controllers). The cloud
 // validates GUID ownership, dedupes, and fans out to the entitlement's devices.
+//
+// A 429 has three sources, told apart only by the body's "error" literal:
+//
+//   - "duplicate alert": an identical alert (controller, kind, measurement
+//     type, severity, transition) was recorded within the last 5 minutes,
+//     counted from arrival. The only 429 that settles an alert, and not always:
+//     the earlier one can belong to a previous episode (alarm, all-clear, alarm
+//     again). When the agent has since delivered different news for the rule, it
+//     keeps the alert and sends it again after those 5 minutes.
+//   - "alert rate exceeded": the relay's hourly alert budget is used up. The
+//     alert was neither recorded nor pushed.
+//   - "rate limited": the per-IP throttle in front of every route. The alert
+//     never reached the handler.
+//
+// The agent keeps its queue and retries on the other two, and on a 429 with an
+// unknown or missing body. So the cloud must not reword "duplicate alert", nor
+// send it without such a recorded alert. Agents up to v1.2.0 drop the alert on
+// any 429.
 type AlertRequest struct {
 	ControllerGUID  string  `json:"controller_guid"`
 	RuleID          string  `json:"rule_id"`

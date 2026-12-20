@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,11 +104,17 @@ type Client struct {
 	// time.Now; tests in this package (same package, not _test) override it
 	// directly rather than threading a parameter through every call site.
 	now func() time.Time
+	// alertsPausedUntil is when Drain may send again after a 429
+	// (alertThrottlePause). Like told, in memory only and unguarded: the poller
+	// goroutine is the only one that drains.
+	alertsPausedUntil time.Time
+	// told is the last alert per rule the cloud accepted since this start.
+	told map[alertSource]toldAlert
 }
 
 // New builds a client around the shared state store.
 func New(st *state.Store) *Client {
-	return &Client{store: st, http: &http.Client{Timeout: RequestTimeout}, now: time.Now}
+	return &Client{store: st, http: &http.Client{Timeout: RequestTimeout}, now: time.Now, told: map[alertSource]toldAlert{}}
 }
 
 // RedeemResult is the parsed POST /enroll/redeem response.
@@ -146,6 +153,10 @@ func (c *Client) Redeem(ctx context.Context, baseURL, code, deviceID string) (Re
 	switch {
 	case status == http.StatusOK:
 		return out, nil
+	case status == http.StatusTooManyRequests:
+		// Only the per-IP throttle produces this here, and the code is still
+		// unspent -- see RotateController for the same reasoning.
+		return RedeemResult{}, fmt.Errorf("%w: redeem HTTP 429", ErrUnavailable)
 	case status >= 400 && status < 500:
 		return RedeemResult{}, fmt.Errorf("%w: redeem HTTP %d", ErrRejected, status)
 	default:
@@ -986,7 +997,7 @@ func knownRelayReason(reason string) string {
 }
 
 // SendAlert queues the alert into the persistent outbox FIRST, then attempts
-// to drain the whole queue in order. A transport failure keeps the queue for
+// to drain the queue (see Drain). A transport failure keeps the queue for
 // the next poll tick; queueing failure is the only hard error.
 func (c *Client) SendAlert(ctx context.Context, req wire.AlertRequest) error {
 	if err := c.store.Update(func(s *state.State) {
@@ -1024,30 +1035,15 @@ func (c *Client) SendAlert(ctx context.Context, req wire.AlertRequest) error {
 // default (6h / 24h). So every rule capable of queueing an Enter/Renotify
 // also re-notifies while its condition persists.
 //
-// wire.TransitionRecover does NOT have that safety net, and staleAlert
-// exempts it from the drop — but ONLY when it is the LAST queued entry for
-// its RuleID (see staleAlert / lastQueuedEntryForRule), not every Recover
-// unconditionally. A recovery commits with rs.Notified = false (stepBanded),
-// so renotifyIfDue — which bails immediately unless rs.Notified is true —
-// can never reconstruct a dropped one: it is a one-shot correction to an
-// already-delivered Enter/Renotify, not a re-derivable fact. Silently
-// dropping the LAST one would leave the user's most recent push permanently
-// claiming an active problem that has, in fact, cleared.
-//
-// "last queued entry for its rule", not "every Recover", is load-bearing
-// (round-2 review finding): a value flapping at a band edge during a
-// weeks-long lapse closes and reopens the same rule's condition repeatedly,
-// queueing one Enter/Recover pair per episode — up to ~25 pairs inside
-// state.OutboxLimit's 50-entry cap. Exempting every Recover unconditionally
-// would flush all of them on reactivation: poolpilot-cloud#90's exact "burst of stale
-// pushes" bug, merely relocated onto Recover instead of Enter/Renotify. Only
-// the rule's LAST queued entry describes its CURRENT state — every earlier
-// entry for the same RuleID (Enter, Renotify, or Recover alike) describes an
-// episode that has already been superseded by something newer in the same
-// queue, whether or not that something newer survives its own staleness
-// check. So only the last entry per rule gets the recovery exemption;
-// everything ahead of it is judged by the ordinary age rule like any other
-// entry.
+// wire.TransitionRecover does NOT have that safety net, so it never goes
+// stale. A recovery commits with rs.Notified = false (stepBanded), so
+// renotifyIfDue — which bails immediately unless rs.Notified is true — can
+// never reconstruct a dropped one: it is a one-shot correction to an
+// already-delivered Enter/Renotify, not a re-derivable fact. Silently dropping
+// it would leave the user's most recent push permanently claiming an active
+// problem that has, in fact, cleared. This cannot bring the burst back: a value
+// flapping at a band edge during a weeks-long lapse queues one Enter/Recover
+// pair per episode, but supersededAlert leaves at most one Recover per rule.
 //
 // 1 hour, an explicit, accepted trade-off, NOT a bound past which nothing is
 // noticeable: it is short compared to a billing lapse (weeks), so a
@@ -1070,102 +1066,246 @@ func (c *Client) SendAlert(ctx context.Context, req wire.AlertRequest) error {
 // noisy.
 const alertStaleness = time.Hour
 
-// staleAlert reports whether head is older than alertStaleness as of now AND
-// eligible to be dropped at all. rest is every OTHER currently-queued entry
-// BEHIND head (i.e. s.Outbox[1:] at the call site) — needed only to decide
-// the one exemption: a wire.TransitionRecover is never stale WHEN it is the
-// last queued entry for its RuleID (see alertStaleness's doc for why "last",
-// not "every"); an EARLIER Recover superseded by a later entry for the same
-// rule is judged by the ordinary age rule below like anything else. For
-// Enter/Renotify (and a superseded Recover), a missing or unparseable
+// alertThrottlePause is how long Drain sends nothing after a 429 that did not
+// settle the alert. A fixed pause instead of the Retry-After header: the
+// control plane's per-IP throttle refills within seconds, its hourly alert
+// budget sends no such header, and a poll (down to 3 s) or a burst of SendAlert
+// calls would otherwise repeat the refused request each time.
+const alertThrottlePause = 30 * time.Second
+
+// alertDuplicateWindow is how long, counted from arrival, the control plane
+// answers an identical alert with cloudErrDuplicateAlert.
+const alertDuplicateWindow = 5 * time.Minute
+
+// alertSource names one rule of one controller. The controller belongs to it:
+// the default rule ids are the same on every controller.
+type alertSource struct{ controllerGUID, ruleID string }
+
+func sourceOf(a wire.AlertRequest) alertSource {
+	return alertSource{a.ControllerGUID, a.RuleID}
+}
+
+// toldAlert is the last alert of a rule the cloud accepted, and when.
+type toldAlert struct {
+	alert wire.AlertRequest
+	at    time.Time
+	// held is the rule's alert the cloud called a duplicate although alert says
+	// something else (zero: none). It waits until at+alertDuplicateWindow.
+	// Normally the cloud means one it got BEFORE alert, so the person has not
+	// heard held; with unsure, the cloud may mean held itself.
+	held wire.AlertRequest
+	// unsure: since alert, a request of this rule got no answer, so the person
+	// may have heard more than alert. Then the whole rule waits while an alert
+	// is held, and nothing is dropped as already over.
+	unsure bool
+}
+
+// sameNews reports whether a and b leave the person with the same last word:
+// both all-clears, or both alarms of one severity.
+func sameNews(a, b wire.AlertRequest) bool {
+	aOver, bOver := a.Transition == wire.TransitionRecover, b.Transition == wire.TransitionRecover
+	return aOver == bOver && (aOver || a.Severity == b.Severity)
+}
+
+// supersededAlert reports whether an entry queued later (rest) replaces a: a
+// later Enter/Renotify of the same rule replaces everything before it, a later
+// Recover only another Recover. So at most the latest Enter/Renotify and the
+// Recover after it remain: a finished episode is still told as alarm and
+// all-clear, and an all-clear never follows or replaces a newer alarm.
+func supersededAlert(a wire.AlertRequest, rest []wire.AlertRequest) bool {
+	for _, r := range rest {
+		if sourceOf(r) == sourceOf(a) && (r.Transition != wire.TransitionRecover || a.Transition == wire.TransitionRecover) {
+			return true
+		}
+	}
+	return false
+}
+
+// staleAlert reports whether a is an Enter/Renotify older than alertStaleness
+// as of now; a Recover never is (see alertStaleness). A missing or unparseable
 // OccurredAt is treated as NOT stale (fail open): OccurredAt is documented
 // "informational" and has always been optional on the wire, so an entry
 // queued by an older build, or a hand-built request that never set it, must
 // keep its pre-existing deliver-don't-drop behaviour rather than being
 // silently discarded by a check it predates.
-func staleAlert(head wire.AlertRequest, rest []wire.AlertRequest, now time.Time) bool {
-	if head.Transition == wire.TransitionRecover && lastQueuedEntryForRule(head.RuleID, rest) {
+func staleAlert(a wire.AlertRequest, now time.Time) bool {
+	if a.Transition == wire.TransitionRecover || a.OccurredAt == "" {
 		return false
 	}
-	if head.OccurredAt == "" {
-		return false
-	}
-	occurred, err := time.Parse(time.RFC3339, head.OccurredAt)
+	occurred, err := time.Parse(time.RFC3339, a.OccurredAt)
 	if err != nil {
 		return false
 	}
 	return now.Sub(occurred) > alertStaleness
 }
 
-// lastQueuedEntryForRule reports whether NO entry in rest names ruleID — i.e.
-// whether the entry rest was sliced from (the queue head, at the call site)
-// is the newest queued word on that rule's state. Transition-agnostic on
-// purpose: an Enter or Renotify for the same rule later in the queue
-// supersedes an earlier Recover exactly as much as a later Recover would.
-func lastQueuedEntryForRule(ruleID string, rest []wire.AlertRequest) bool {
-	for _, r := range rest {
-		if r.RuleID == ruleID {
-			return false
-		}
+// heldAndOver reports whether q[i] is an alarm the cloud held back whose
+// all-clear is queued behind it, or that all-clear when an all-clear is already
+// the last the person heard. Neither is news any more.
+func (c *Client) heldAndOver(q []wire.AlertRequest, i int) bool {
+	a, last := q[i], c.told[sourceOf(q[i])]
+	if last.unsure {
+		return false
 	}
-	return true
+	if a.Transition == wire.TransitionRecover {
+		return last.alert.Transition == wire.TransitionRecover && slices.Contains(q[:i], last.held)
+	}
+	return a == last.held && slices.ContainsFunc(q[i+1:], func(r wire.AlertRequest) bool {
+		return sourceOf(r) == sourceOf(a) && r.Transition == wire.TransitionRecover
+	})
 }
 
-// Drain delivers queued alerts in order. Per entry: stale (an Enter/Renotify
-// older than alertStaleness by OccurredAt — Recover is exempt, see
-// staleAlert's doc) → drop unattempted; 2xx → delivered, remove; 429 → the
-// cloud deduped/rate-limited it, which is
-// delivered-equivalent, drop; 401/403 → treated like 5xx (keep the queue): a
-// cloud-side auth hiccup — a token store restored from backup, a deploy race
-// — is not reliably permanent, and draining through it would destroy every
-// queued alert one by one; remaining 4xx → validation-rejected, drop + log;
-// transport error or 5xx → keep everything from this entry on and return
-// ErrUnavailable.
+// trimOutbox drops the queued alerts not worth sending any more and returns
+// what is left.
+func (c *Client) trimOutbox() ([]wire.AlertRequest, error) {
+	now := c.now()
+	drop := func(q []wire.AlertRequest, i int) bool {
+		return supersededAlert(q[i], q[i+1:]) || staleAlert(q[i], now) || c.heldAndOver(q, i)
+	}
+	q := c.store.Get().Outbox
+	dropped := false
+	for i := range q {
+		if drop(q, i) {
+			dropped = true
+			slog.Warn("dropping outdated queued alert", "guid", q[i].ControllerGUID, "rule", q[i].RuleID, "transition", q[i].Transition, "occurred_at", q[i].OccurredAt)
+		}
+	}
+	if !dropped {
+		return q, nil
+	}
+	var kept []wire.AlertRequest
+	if err := c.store.Update(func(st *state.State) {
+		for i := range st.Outbox {
+			if !drop(st.Outbox, i) {
+				kept = append(kept, st.Outbox[i])
+			}
+		}
+		st.Outbox = slices.Clone(kept)
+	}); err != nil {
+		return nil, fmt.Errorf("cloud: trim outbox: %w", err)
+	}
+	return kept, nil
+}
+
+// nextAlert picks the alert to send: the oldest of the rule that was told
+// least recently (never told first, then queue order). A rule that keeps
+// flapping thus cannot use up the hourly alert budget ahead of the others.
+// A rule whose next alert is held is skipped; ok is false when nothing is left to send.
+func (c *Client) nextAlert(q []wire.AlertRequest) (next wire.AlertRequest, ok bool) {
+	seen := map[alertSource]bool{}
+	var nextAt time.Time
+	for _, a := range q {
+		src := sourceOf(a)
+		if seen[src] {
+			continue
+		}
+		seen[src] = true
+		last := c.told[src]
+		if last.held != (wire.AlertRequest{}) && (last.unsure || a == last.held) && c.now().Before(last.at.Add(alertDuplicateWindow)) {
+			continue
+		}
+		if !ok || last.at.Before(nextAt) {
+			next, nextAt, ok = a, last.at, true
+		}
+	}
+	return next, ok
+}
+
+// Drain delivers the queued alerts that still matter: it drops the superseded
+// and the stale ones (supersededAlert, staleAlert), then sends the rest, in
+// order within a rule and the least recently told rule first (nextAlert). Per
+// answer:
+//   - 2xx → delivered, remove.
+//   - 429 with the body cloudErrDuplicateAlert → the cloud recorded an
+//     identical alert within alertDuplicateWindow. Normally that is this alert
+//     or the same news, so remove. But when the rule's last accepted alert says
+//     something else (alarm, all-clear, alarm again), the person would be left
+//     with that: keep it and send it again once the window has passed. Other
+//     rules go on meanwhile. A worse alarm does not wait, and an alarm that
+//     is over by then is dropped (heldAndOver), unless a request of the rule
+//     got no answer (toldAlert.unsure). After a restart the last alert is
+//     unknown, and a duplicate counts as delivered. One gap is left: if the
+//     response to an all-clear is lost and the alarm returns within the window
+//     and before the all-clear is retried, the relay takes the duplicate for
+//     the alarm it told, and the person is left with the all-clear until the
+//     next reminder.
+//   - any other 429 → keep the queue, send nothing for alertThrottlePause and
+//     return ErrUnavailable: the per-IP throttle and the hourly alert budget
+//     both refuse BEFORE the alert is recorded or pushed, and an unknown or
+//     missing body is no proof that it was.
+//   - 401/403 → treated like 5xx (keep the queue): a cloud-side auth hiccup — a
+//     token store restored from backup, a deploy race — is not reliably
+//     permanent, and draining through it would destroy every queued alert one
+//     by one.
+//   - remaining 4xx → validation-rejected, drop + log.
+//   - transport error or 5xx → keep the queue and return ErrUnavailable.
 //
 // While the tunnel is parked (state.State.TunnelParked — the control plane
 // said the household is not entitled, or does not know the token) Drain sends
 // nothing and keeps the queue: every delivery would be refused, once per poll
-// tick. The staleness rule above still trims it once delivery resumes.
+// tick. The rules above still trim it once delivery resumes.
 func (c *Client) Drain(ctx context.Context) error {
 	for {
 		s := c.store.Get()
 		if len(s.Outbox) == 0 || s.TunnelParked() {
 			return nil
 		}
-		head := s.Outbox[0]
-
-		if staleAlert(head, s.Outbox[1:], c.now()) {
-			slog.Warn("dropping stale queued alert", "rule", head.RuleID, "transition", head.Transition, "occurred_at", head.OccurredAt)
-			if err := c.popOutboxHead(); err != nil {
-				return err
-			}
-			continue
+		if c.now().Before(c.alertsPausedUntil) {
+			return fmt.Errorf("%w: alerts delivery paused after HTTP 429 (queued=%d)", ErrUnavailable, len(s.Outbox))
+		}
+		queued, err := c.trimOutbox()
+		if err != nil {
+			return err
+		}
+		next, ok := c.nextAlert(queued)
+		if !ok {
+			return nil
 		}
 
 		var resp wire.AlertResponse
-		status, err := c.doJSON(ctx, http.MethodPost, s.Cloud.BaseURL+"/alerts", s.Cloud.FrpcToken, head, &resp)
+		status, errCode, err := c.doJSONErrCode(ctx, http.MethodPost, s.Cloud.BaseURL+"/alerts", s.Cloud.FrpcToken, next, &resp)
 		if err != nil || status >= 500 || status == http.StatusUnauthorized || status == http.StatusForbidden {
-			return fmt.Errorf("%w: alerts delivery (queued=%d, status=%d)", ErrUnavailable, len(s.Outbox), status)
+			if last, known := c.told[sourceOf(next)]; known && (err != nil || status >= 500) {
+				last.unsure = true
+				c.told[sourceOf(next)] = last
+			}
+			return fmt.Errorf("%w: alerts delivery (queued=%d, status=%d)", ErrUnavailable, len(queued), status)
 		}
-		if status >= 400 && status != http.StatusTooManyRequests {
-			slog.Warn("dropping undeliverable alert", "status", status, "rule", head.RuleID, "transition", head.Transition)
+		duplicate := status == http.StatusTooManyRequests && errCode == cloudErrDuplicateAlert
+		src, now := sourceOf(next), c.now()
+		switch {
+		case duplicate:
+			last, known := c.told[src]
+			if known && !sameNews(last.alert, next) && now.Before(last.at.Add(alertDuplicateWindow)) {
+				last.held = next
+				c.told[src] = last
+				slog.Info("alert kept: the cloud still counts it as a duplicate of an earlier episode", "rule", next.RuleID, "transition", next.Transition)
+				continue
+			}
+			c.told[src] = toldAlert{alert: next, at: now}
+		case status == http.StatusTooManyRequests:
+			c.alertsPausedUntil = now.Add(alertThrottlePause)
+			return fmt.Errorf("%w: alerts delivery throttled (queued=%d, status=429, error=%q)", ErrUnavailable, len(queued), errCode)
+		case status >= 400:
+			slog.Warn("dropping undeliverable alert", "status", status, "rule", next.RuleID, "transition", next.Transition)
+		default:
+			c.told[src] = toldAlert{alert: next, at: now}
 		}
-		// Delivered, deduped (429), or permanently rejected — pop the head.
-		if err := c.popOutboxHead(); err != nil {
+		if err := c.removeQueuedAlert(next); err != nil {
 			return err
 		}
 	}
 }
 
-// popOutboxHead removes the outbox's front entry. Compare-by-position is
-// safe: SendAlert only appends.
-func (c *Client) popOutboxHead() error {
+// removeQueuedAlert removes the first queued entry equal to a. By value, not
+// position: the outbox may have been cleared while the request was in flight.
+func (c *Client) removeQueuedAlert(a wire.AlertRequest) error {
 	if err := c.store.Update(func(st *state.State) {
-		if len(st.Outbox) > 0 {
-			st.Outbox = st.Outbox[1:]
+		if i := slices.Index(st.Outbox, a); i >= 0 {
+			st.Outbox = slices.Delete(slices.Clone(st.Outbox), i, i+1)
 		}
 	}); err != nil {
-		return fmt.Errorf("cloud: pop outbox: %w", err)
+		return fmt.Errorf("cloud: remove queued alert: %w", err)
 	}
 	return nil
 }
@@ -1174,6 +1314,10 @@ func (c *Client) popOutboxHead() error {
 // household's live-app-bearer cap (poolpilot-cloud internal/api: add-device,
 // redeem-voucher and, since poolpilot-cloud#278, /device-vouchers).
 const cloudErrTooManyActiveBearers = "too many active bearers"
+
+// cloudErrDuplicateAlert is the control plane's error literal for the one 429
+// on POST /alerts that means "already recorded" (see wire.AlertRequest).
+const cloudErrDuplicateAlert = "duplicate alert"
 
 // maxErrorBodyBytes caps how much of a control-plane ERROR body is read: an
 // error body is a one-field {"error": "..."} object, so anything bigger is not

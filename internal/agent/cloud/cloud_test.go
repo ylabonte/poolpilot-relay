@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,6 +114,21 @@ func TestRedeemSendsAgentID(t *testing.T) {
 	}
 	if gotDeviceID != "dev-1" {
 		t.Errorf("device_id sent = %q, want dev-1 (the founding device's id, for the cloud link)", gotDeviceID)
+	}
+}
+
+// TestRedeemThrottled429IsTransient: the redeem handler sends no 429 itself,
+// so one comes from the per-IP throttle and the code is still unspent.
+// ErrRejected would tell the user their code is dead (410 code_rejected).
+func TestRedeemThrottled429IsTransient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+	}))
+	defer srv.Close()
+	c := New(newStore(t, ""))
+	if _, err := c.Redeem(context.Background(), srv.URL, "AAAA-BBBB", "dev-1"); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("429 must map to ErrUnavailable, got %v", err)
 	}
 }
 
@@ -552,14 +568,15 @@ func TestQueueSurvivesTransient500ThenDrains(t *testing.T) {
 	}
 }
 
-func TestDrainDropsOn400And429(t *testing.T) {
+func TestDrainDropsOn400AndDuplicate429(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		switch calls.Add(1) {
 		case 1:
 			w.WriteHeader(http.StatusBadRequest) // permanently invalid → drop
 		case 2:
-			w.WriteHeader(http.StatusTooManyRequests) // deduped → delivered-equivalent, drop
+			w.WriteHeader(http.StatusTooManyRequests) // already recorded → delivered, drop
+			_, _ = w.Write([]byte(`{"error":"duplicate alert"}`))
 		default:
 			t.Error("unexpected extra delivery attempt — dropped entries must not be retried")
 		}
@@ -581,6 +598,501 @@ func TestDrainDropsOn400And429(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Errorf("delivery attempts = %d, want 2", calls.Load())
+	}
+}
+
+// --- 429 on POST /alerts: only "duplicate alert" settles an entry ---
+
+// drainAgainst seeds a store with outbox and returns it with a client whose
+// clock reads *now.
+func drainAgainst(t *testing.T, now *time.Time, outbox []wire.AlertRequest, h http.HandlerFunc) (*Client, *state.Store) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	st := newStore(t, srv.URL)
+	c := New(st)
+	c.now = func() time.Time { return *now }
+	if err := st.Update(func(s *state.State) { s.Outbox = outbox }); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+	return c, st
+}
+
+// TestDrainKeepsQueueOnAnyOther429: the alert was neither recorded nor pushed,
+// so nothing may leave the queue, and it is delivered, in order, once the
+// cloud accepts again.
+func TestDrainKeepsQueueOnAnyOther429(t *testing.T) {
+	for name, body := range map[string]string{
+		"per-IP throttle":     `{"error":"rate limited"}`,
+		"hourly alert budget": `{"error":"alert rate exceeded"}`,
+		"unknown literal":     `{"error":"something newer"}`,
+		"empty body":          ``,
+		"proxy page":          `<html>429 Too Many Requests</html>`,
+		"near miss":           `{"error":"duplicate alert id"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			throttled := true
+			var got []string
+			c, st := drainAgainst(t, &now, []wire.AlertRequest{alertReqAt("first", now), alertReqAt("second", now)},
+				func(w http.ResponseWriter, r *http.Request) {
+					if throttled {
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(body))
+						return
+					}
+					var req wire.AlertRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					got = append(got, req.RuleID)
+					_ = json.NewEncoder(w).Encode(wire.AlertResponse{Delivered: 1})
+				})
+
+			if err := c.Drain(context.Background()); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("Drain = %v, want ErrUnavailable", err)
+			}
+			if q := st.Get().Outbox; len(q) != 2 {
+				t.Fatalf("outbox = %d, want both entries kept", len(q))
+			}
+
+			throttled = false
+			now = now.Add(alertThrottlePause)
+			if err := c.Drain(context.Background()); err != nil {
+				t.Fatalf("Drain after the throttle: %v", err)
+			}
+			if len(got) != 2 || got[0] != "first" || got[1] != "second" {
+				t.Errorf("delivered = %v, want first, second", got)
+			}
+			if q := st.Get().Outbox; len(q) != 0 {
+				t.Errorf("outbox = %d, want empty", len(q))
+			}
+		})
+	}
+}
+
+// TestDrainPausesAfterAThrottle429: one refused request per pause, however
+// many alerts are raised or polls run meanwhile (a poll can run every 3 s).
+func TestDrainPausesAfterAThrottle429(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	calls := 0
+	c, st := drainAgainst(t, &now, []wire.AlertRequest{alertReqAt("r0", now)},
+		func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+
+	_ = c.Drain(context.Background())
+	now = now.Add(alertThrottlePause - time.Second)
+	if err := c.SendAlert(context.Background(), alertReqAt("r1", now)); err != nil {
+		t.Fatalf("SendAlert during the pause: %v", err)
+	}
+	if err := c.Drain(context.Background()); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("Drain during the pause = %v, want ErrUnavailable", err)
+	}
+	if calls != 1 {
+		t.Errorf("requests = %d, want 1 until the pause is over", calls)
+	}
+	if q := st.Get().Outbox; len(q) != 2 {
+		t.Errorf("outbox = %d, want the new alert queued behind the old one", len(q))
+	}
+
+	now = now.Add(time.Second)
+	_ = c.Drain(context.Background())
+	if calls != 2 {
+		t.Errorf("requests = %d, want a retry once the pause is over", calls)
+	}
+}
+
+// TestDrainThrottledQueueStillAgesOut: a throttle that outlasts alertStaleness
+// must not end in a burst of old pushes. The old Enter is dropped, and the
+// all-clear that is the rule's last word is still delivered.
+func TestDrainThrottledQueueStillAgesOut(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	recover := alertReqAt("rule", now)
+	recover.Transition = wire.TransitionRecover
+	throttled := true
+	var got []string
+	c, st := drainAgainst(t, &now, []wire.AlertRequest{alertReqAt("rule", now), recover},
+		func(w http.ResponseWriter, r *http.Request) {
+			if throttled {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			var req wire.AlertRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			got = append(got, req.Transition)
+			_ = json.NewEncoder(w).Encode(wire.AlertResponse{Delivered: 1})
+		})
+
+	_ = c.Drain(context.Background())
+	throttled = false
+	now = now.Add(alertStaleness + time.Minute)
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if len(got) != 1 || got[0] != wire.TransitionRecover {
+		t.Errorf("delivered = %v, want only the recover", got)
+	}
+	if q := st.Get().Outbox; len(q) != 0 {
+		t.Errorf("outbox = %d, want empty", len(q))
+	}
+}
+
+// --- which queued alerts are still worth sending, and in what order ---
+
+// alertOf is alertReqAt with a controller and a transition.
+func alertOf(guid, rule, transition string, at time.Time) wire.AlertRequest {
+	req := alertReqAt(rule, at)
+	req.ControllerGUID, req.Transition = guid, transition
+	return req
+}
+
+// recordingCloud accepts alerts like the control plane: within 5 minutes of
+// arrival the same tuple is a duplicate. It returns what it recorded.
+func recordingCloud(t *testing.T, now *time.Time, outbox []wire.AlertRequest) (*Client, *state.Store, *[]string) {
+	t.Helper()
+	var got []string
+	arrived := map[string]time.Time{}
+	c, st := drainAgainst(t, now, outbox, func(w http.ResponseWriter, r *http.Request) {
+		var req wire.AlertRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		id := req.ControllerGUID + "/" + req.RuleID + "/" + req.Severity + "/" + req.Transition
+		if at, ok := arrived[id]; ok && now.Sub(at) < 5*time.Minute {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"duplicate alert"}`))
+			return
+		}
+		arrived[id] = *now
+		got = append(got, id)
+		_ = json.NewEncoder(w).Encode(wire.AlertResponse{Delivered: 1})
+	})
+	return c, st, &got
+}
+
+// TestDrainSendsOnlyTheLatestEpisodePerRule: what a newer alert of the same
+// rule replaced is not sent, and a finished episode is still told as alarm
+// and all-clear.
+func TestDrainSendsOnlyTheLatestEpisodePerRule(t *testing.T) {
+	const e, n, r = wire.TransitionEnter, wire.TransitionRenotify, wire.TransitionRecover
+	for name, tc := range map[string]struct{ queued, want []string }{
+		"finished episode":         {[]string{e, r}, []string{e, r}},
+		"reopened":                 {[]string{e, r, e}, []string{e}},
+		"reopened, alarm was told": {[]string{r, e}, []string{e}},
+		"two finished episodes":    {[]string{e, r, e, r}, []string{e, r}},
+		"reminder":                 {[]string{e, n}, []string{n}},
+		"reminder, then over":      {[]string{e, n, r}, []string{n, r}},
+		"only the all-clear":       {[]string{r}, []string{r}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			var outbox []wire.AlertRequest
+			for _, transition := range tc.queued {
+				outbox = append(outbox, alertOf("g1", "ph", transition, now))
+			}
+			c, st, got := recordingCloud(t, &now, outbox)
+			if err := c.Drain(context.Background()); err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+			var want []string
+			for _, transition := range tc.want {
+				want = append(want, "g1/ph/bad/"+transition)
+			}
+			if !slices.Equal(*got, want) {
+				t.Errorf("recorded = %v, want %v", *got, want)
+			}
+			if q := st.Get().Outbox; len(q) != 0 {
+				t.Errorf("outbox = %d, want empty", len(q))
+			}
+		})
+	}
+}
+
+// TestDrainKeepsTheLatestSeverity: warn → bad → warn are all Enters.
+func TestDrainKeepsTheLatestSeverity(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	warn := alertOf("g1", "ph", wire.TransitionEnter, now)
+	warn.Severity = "warn"
+	c, _, got := recordingCloud(t, &now, []wire.AlertRequest{warn, alertOf("g1", "ph", wire.TransitionEnter, now)})
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if want := []string{"g1/ph/bad/enter"}; !slices.Equal(*got, want) {
+		t.Errorf("recorded = %v, want %v", *got, want)
+	}
+}
+
+// TestDrainRetriesADuplicateThatWouldLeaveAFalseAllClear: alarm and all-clear
+// were just told together, then the alarm is back. The cloud calls it a
+// duplicate of the first one, but the person's last word is "back in range".
+// The alert waits out the window without holding up other rules.
+func TestDrainRetriesADuplicateThatWouldLeaveAFalseAllClear(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	c, st, got := recordingCloud(t, &now, []wire.AlertRequest{
+		alertOf("g1", "ph", wire.TransitionEnter, now),
+		alertOf("g1", "ph", wire.TransitionRecover, now),
+	})
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	start := now
+	now = now.Add(time.Minute)
+	for _, rule := range []string{"ph", "orp"} {
+		if err := c.SendAlert(context.Background(), alertOf("g1", rule, wire.TransitionEnter, now)); err != nil {
+			t.Fatalf("SendAlert: %v", err)
+		}
+	}
+	want := []string{"g1/ph/bad/enter", "g1/ph/bad/recover", "g1/orp/bad/enter"}
+	if !slices.Equal(*got, want) {
+		t.Fatalf("recorded = %v, want %v", *got, want)
+	}
+	if q := st.Get().Outbox; len(q) != 1 || q[0].RuleID != "ph" {
+		t.Fatalf("outbox = %+v, want the reopened alarm kept", q)
+	}
+
+	now = start.Add(5 * time.Minute)
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain after the window: %v", err)
+	}
+	if want = append(want, "g1/ph/bad/enter"); !slices.Equal(*got, want) {
+		t.Errorf("recorded = %v, want %v", *got, want)
+	}
+	if q := st.Get().Outbox; len(q) != 0 {
+		t.Errorf("outbox = %d, want empty", len(q))
+	}
+}
+
+// TestDrainWithAHeldAlert: what may and may not wait while the cloud calls a
+// returning alert a duplicate. Each step is raised that many
+// seconds after the start; want is everything the cloud recorded.
+func TestDrainWithAHeldAlert(t *testing.T) {
+	type step struct {
+		after                int
+		severity, transition string
+	}
+	const e, r = wire.TransitionEnter, wire.TransitionRecover
+	held := []step{{0, "warn", e}, {30, "warn", r}, {60, "warn", e}}
+	for name, tc := range map[string]struct {
+		steps []step
+		want  []string
+	}{
+		"a worse alarm does not wait": {append(held[:3:3], step{90, "bad", e}),
+			[]string{"warn/enter", "warn/recover", "bad/enter"}},
+		"a held alarm that is over is not sent": {append(held[:3:3], step{90, "warn", r}),
+			[]string{"warn/enter", "warn/recover"}},
+		"the all-clear of another alarm does not wait": {
+			[]step{{0, "warn", e}, {30, "bad", e}, {60, "warn", e}, {90, "warn", r}},
+			[]string{"warn/enter", "bad/enter", "warn/recover"}},
+		"an alarm back during a held all-clear is not told twice": {
+			[]step{{0, "bad", e}, {30, "bad", r}, {310, "bad", e}, {320, "bad", r}, {325, "bad", e}},
+			[]string{"bad/enter", "bad/recover", "bad/enter"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			now := start
+			c, st, got := recordingCloud(t, &now, nil)
+			for _, s := range tc.steps {
+				now = start.Add(time.Duration(s.after) * time.Second)
+				req := alertOf("g1", "ph", s.transition, now)
+				req.Severity = s.severity
+				if err := c.SendAlert(context.Background(), req); err != nil {
+					t.Fatalf("SendAlert: %v", err)
+				}
+			}
+			var want []string
+			for _, w := range tc.want {
+				want = append(want, "g1/ph/"+w)
+			}
+			if !slices.Equal(*got, want) {
+				t.Errorf("recorded = %v, want %v", *got, want)
+			}
+			if q := st.Get().Outbox; len(q) != 0 {
+				t.Errorf("outbox = %+v, want empty", q)
+			}
+			now = now.Add(10 * time.Minute)
+			_ = c.Drain(context.Background())
+			if !slices.Equal(*got, want) {
+				t.Errorf("recorded later = %v, want %v", *got, want)
+			}
+		})
+	}
+}
+
+// TestDrainWithLostAnswers polls every 10 s against a cloud that records an
+// alert but loses the answer (lost), or cannot be reached (down): a held alert
+// may have reached the person after all. want is everything recorded, in order.
+func TestDrainWithLostAnswers(t *testing.T) {
+	const e, r = wire.TransitionEnter, wire.TransitionRecover
+	for name, tc := range map[string]struct {
+		raise map[int]string
+		lost  int    // the answer to what arrives in this second is lost
+		down  [2]int // from, to
+		until int
+		want  []string
+	}{
+		"all-clear after a lost alarm": {
+			raise: map[int]string{0: e, 310: r, 400: e, 500: r}, lost: 400, until: 1500,
+			want: []string{e, r, e, r}},
+		"all-clear after a lost alarm and an outage": {
+			raise: map[int]string{0: e, 310: r, 400: e, 1000: r}, lost: 400, down: [2]int{420, 1100}, until: 2000,
+			want: []string{e, r, e, e, r}},
+		"alarm after a lost all-clear": {
+			raise: map[int]string{0: e, 30: r, 60: e}, lost: 30, until: 1000,
+			want: []string{e, r, e}},
+		"flapping that ended on the last word": {
+			raise: map[int]string{0: e, 30: r, 60: e, 90: r, 120: e, 150: r}, lost: -1, until: 1000,
+			want: []string{e, r}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			now, second := start, 0
+			arrived := map[string]time.Time{}
+			var got []string
+			var mu sync.Mutex // an aborted answer does not order handler and loop
+			c, st := drainAgainst(t, &now, nil, func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if second >= tc.down[0] && second < tc.down[1] {
+					panic(http.ErrAbortHandler)
+				}
+				var a wire.AlertRequest
+				_ = json.NewDecoder(req.Body).Decode(&a)
+				if at, ok := arrived[a.Transition]; ok && now.Sub(at) < 5*time.Minute {
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"error":"duplicate alert"}`))
+					return
+				}
+				arrived[a.Transition] = now
+				got = append(got, a.Transition)
+				if second == tc.lost {
+					panic(http.ErrAbortHandler)
+				}
+				_ = json.NewEncoder(w).Encode(wire.AlertResponse{Delivered: 1})
+			})
+			for at := 0; at <= tc.until; at += 10 {
+				mu.Lock()
+				second, now = at, start.Add(time.Duration(at)*time.Second)
+				mu.Unlock()
+				if transition, ok := tc.raise[at]; ok {
+					_ = c.SendAlert(context.Background(), alertOf("g1", "ph", transition, now))
+				} else {
+					_ = c.Drain(context.Background())
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("recorded = %v, want %v", got, tc.want)
+			}
+			if q := st.Get().Outbox; len(q) != 0 {
+				t.Errorf("outbox = %+v, want empty", q)
+			}
+		})
+	}
+}
+
+// TestDrainReportsANewEpisodeAfterADroppedHeldOne: only the alarm the cloud
+// held may vanish with its all-clear, not a later one queued in an outage.
+func TestDrainReportsANewEpisodeAfterADroppedHeldOne(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	c, st, got := recordingCloud(t, &now, nil)
+	for _, transition := range []string{wire.TransitionEnter, wire.TransitionRecover, wire.TransitionEnter, wire.TransitionRecover} {
+		_ = c.SendAlert(context.Background(), alertOf("g1", "ph", transition, now))
+		now = now.Add(30 * time.Second)
+	}
+	*got = nil
+	now = now.Add(30 * time.Minute)
+	if err := st.Update(func(s *state.State) {
+		s.Outbox = []wire.AlertRequest{
+			alertOf("g1", "ph", wire.TransitionEnter, now.Add(-10*time.Minute)),
+			alertOf("g1", "ph", wire.TransitionRecover, now),
+		}
+	}); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if want := []string{"g1/ph/bad/enter", "g1/ph/bad/recover"}; !slices.Equal(*got, want) {
+		t.Errorf("recorded = %v, want %v", *got, want)
+	}
+}
+
+// TestDrainSettlesADuplicateThatIsTheLastWord: the alarm was told, its
+// all-clear and the next alarm were queued. The all-clear is superseded, and
+// the duplicate alarm is what the person already knows.
+func TestDrainSettlesADuplicateThatIsTheLastWord(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	c, st, got := recordingCloud(t, &now, []wire.AlertRequest{alertOf("g1", "ph", wire.TransitionEnter, now)})
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	if err := st.Update(func(s *state.State) {
+		s.Outbox = []wire.AlertRequest{
+			alertOf("g1", "ph", wire.TransitionRecover, now.Add(-time.Minute)),
+			alertOf("g1", "ph", wire.TransitionEnter, now),
+		}
+	}); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if want := []string{"g1/ph/bad/enter"}; !slices.Equal(*got, want) {
+		t.Errorf("recorded = %v, want %v", *got, want)
+	}
+	if q := st.Get().Outbox; len(q) != 0 {
+		t.Errorf("outbox = %d, want empty", len(q))
+	}
+}
+
+// TestDrainSendsTheLeastRecentlyToldRuleFirst: with one free slot in the
+// hourly budget, a rule that keeps flapping must not take it from another.
+func TestDrainSendsTheLeastRecentlyToldRuleFirst(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	free := 1
+	var got []string
+	c, st := drainAgainst(t, &now, []wire.AlertRequest{alertOf("g1", "noisy", wire.TransitionEnter, now)},
+		func(w http.ResponseWriter, r *http.Request) {
+			if free == 0 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"alert rate exceeded"}`))
+				return
+			}
+			free--
+			var req wire.AlertRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			got = append(got, req.RuleID)
+			_ = json.NewEncoder(w).Encode(wire.AlertResponse{Delivered: 1})
+		})
+	_ = c.Drain(context.Background())
+	if err := st.Update(func(s *state.State) {
+		s.Outbox = []wire.AlertRequest{
+			alertOf("g1", "noisy", wire.TransitionRecover, now),
+			alertOf("g1", "important", wire.TransitionEnter, now),
+		}
+	}); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+	free = 1
+	_ = c.Drain(context.Background())
+	if want := []string{"noisy", "important"}; !slices.Equal(got, want) {
+		t.Errorf("recorded = %v, want %v", got, want)
+	}
+}
+
+// TestDrainTellsControllersApart: default rule ids are the same on every
+// controller, so B's alert must not replace A's all-clear.
+func TestDrainTellsControllersApart(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	c, _, got := recordingCloud(t, &now, []wire.AlertRequest{
+		alertOf("A", "default-ph", wire.TransitionRecover, now.Add(-2*time.Hour)),
+		alertOf("B", "default-ph", wire.TransitionEnter, now),
+	})
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if want := []string{"A/default-ph/bad/recover", "B/default-ph/bad/enter"}; !slices.Equal(*got, want) {
+		t.Errorf("recorded = %v, want %v", *got, want)
 	}
 }
 
