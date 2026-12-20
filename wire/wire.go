@@ -9,11 +9,11 @@ package wire
 
 import "github.com/ylabonte/poolpilot-relay/bands"
 
-// APISubdomainSuffix builds the tunneled LAN-API vhost: "<guid>-api.<subdomain
-// host>". Controller GUIDs are 32-char hex (idgen.GUID), so a "-api" label can
-// never collide with a real GUID, and "<guid>-api" stays a single DNS label
-// (36 chars) — required for the *.remote.poolpilot.eu wildcard cert, which
-// matches exactly one label.
+// APISubdomainSuffix marks a controller's LAN-API label. On its own it builds
+// the retired host "<guid>-api.<subdomain host>", still carried in
+// remote_api_url but no longer served; it is also the base of
+// APIE2ESubdomainSuffix below. Controller GUIDs are 32-char hex (idgen.GUID),
+// so a "-api" label can never collide with a real GUID.
 const APISubdomainSuffix = "-api"
 
 // E2ESubdomainSuffix and APIE2ESubdomainSuffix build the end-to-end encrypted
@@ -35,10 +35,10 @@ const (
 
 // E2ECtrlProxyPrefix and E2EAPIProxyPrefix name a controller's two frp https
 // proxies: "e2e-<GUID>" (controller plane) and "e2eapi-<GUID>" (LAN API) — the
-// only proxies a current relay registers. What the cloud's frps plugin
-// authorizes is the subdomain; the names have to be unique per relay and
-// distinct from the "ctrl-<GUID>" / "api-<GUID>" http proxies that relays up
-// to v0.12.x register; the cloud refuses those (poolpilot-cloud#297).
+// only proxies a current relay registers. The cloud's frps plugin checks
+// ownership by subdomain and accepts exactly these names for the two E2E
+// labels. They differ from the "ctrl-<GUID>" / "api-<GUID>" http proxies that
+// relays up to v0.12.x register; the cloud refuses those (poolpilot-cloud#297).
 const (
 	E2ECtrlProxyPrefix = "e2e-"
 	E2EAPIProxyPrefix  = "e2eapi-"
