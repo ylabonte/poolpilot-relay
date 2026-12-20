@@ -552,14 +552,15 @@ func TestQueueSurvivesTransient500ThenDrains(t *testing.T) {
 	}
 }
 
-func TestDrainDropsOn400And429(t *testing.T) {
+func TestDrainDropsOn400AndDuplicate429(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		switch calls.Add(1) {
 		case 1:
 			w.WriteHeader(http.StatusBadRequest) // permanently invalid → drop
 		case 2:
-			w.WriteHeader(http.StatusTooManyRequests) // deduped → delivered-equivalent, drop
+			w.WriteHeader(http.StatusTooManyRequests) // already recorded → delivered, drop
+			_, _ = w.Write([]byte(`{"error":"duplicate alert"}`))
 		default:
 			t.Error("unexpected extra delivery attempt — dropped entries must not be retried")
 		}
@@ -581,6 +582,142 @@ func TestDrainDropsOn400And429(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Errorf("delivery attempts = %d, want 2", calls.Load())
+	}
+}
+
+// --- 429 on POST /alerts: only "duplicate alert" settles an entry ---
+
+// drainAgainst seeds a store with outbox and returns it with a client whose
+// clock reads *now.
+func drainAgainst(t *testing.T, now *time.Time, outbox []wire.AlertRequest, h http.HandlerFunc) (*Client, *state.Store) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	st := newStore(t, srv.URL)
+	c := New(st)
+	c.now = func() time.Time { return *now }
+	if err := st.Update(func(s *state.State) { s.Outbox = outbox }); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+	return c, st
+}
+
+// TestDrainKeepsQueueOnAnyOther429: the alert was neither recorded nor pushed,
+// so nothing may leave the queue, and it is delivered, in order, once the
+// cloud accepts again.
+func TestDrainKeepsQueueOnAnyOther429(t *testing.T) {
+	for name, body := range map[string]string{
+		"per-IP throttle":     `{"error":"rate limited"}`,
+		"hourly alert budget": `{"error":"alert rate exceeded"}`,
+		"unknown literal":     `{"error":"something newer"}`,
+		"empty body":          ``,
+		"proxy page":          `<html>429 Too Many Requests</html>`,
+		"near miss":           `{"error":"duplicate alert id"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			throttled := true
+			var got []string
+			c, st := drainAgainst(t, &now, []wire.AlertRequest{alertReqAt("first", now), alertReqAt("second", now)},
+				func(w http.ResponseWriter, r *http.Request) {
+					if throttled {
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(body))
+						return
+					}
+					var req wire.AlertRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					got = append(got, req.RuleID)
+					_ = json.NewEncoder(w).Encode(wire.AlertResponse{Delivered: 1})
+				})
+
+			if err := c.Drain(context.Background()); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("Drain = %v, want ErrUnavailable", err)
+			}
+			if q := st.Get().Outbox; len(q) != 2 {
+				t.Fatalf("outbox = %d, want both entries kept", len(q))
+			}
+
+			throttled = false
+			now = now.Add(alertThrottlePause)
+			if err := c.Drain(context.Background()); err != nil {
+				t.Fatalf("Drain after the throttle: %v", err)
+			}
+			if len(got) != 2 || got[0] != "first" || got[1] != "second" {
+				t.Errorf("delivered = %v, want first, second", got)
+			}
+			if q := st.Get().Outbox; len(q) != 0 {
+				t.Errorf("outbox = %d, want empty", len(q))
+			}
+		})
+	}
+}
+
+// TestDrainPausesAfterAThrottle429: one refused request per pause, however
+// many alerts are raised or polls run meanwhile (a poll can run every 3 s).
+func TestDrainPausesAfterAThrottle429(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	calls := 0
+	c, st := drainAgainst(t, &now, []wire.AlertRequest{alertReqAt("r0", now)},
+		func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+
+	_ = c.Drain(context.Background())
+	now = now.Add(alertThrottlePause - time.Second)
+	if err := c.SendAlert(context.Background(), alertReqAt("r1", now)); err != nil {
+		t.Fatalf("SendAlert during the pause: %v", err)
+	}
+	if err := c.Drain(context.Background()); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("Drain during the pause = %v, want ErrUnavailable", err)
+	}
+	if calls != 1 {
+		t.Errorf("requests = %d, want 1 until the pause is over", calls)
+	}
+	if q := st.Get().Outbox; len(q) != 2 {
+		t.Errorf("outbox = %d, want the new alert queued behind the old one", len(q))
+	}
+
+	now = now.Add(time.Second)
+	_ = c.Drain(context.Background())
+	if calls != 2 {
+		t.Errorf("requests = %d, want a retry once the pause is over", calls)
+	}
+}
+
+// TestDrainThrottledQueueStillAgesOut: a throttle that outlasts alertStaleness
+// must not end in a burst of old pushes. The old Enter is dropped, and the
+// all-clear that is the rule's last word is still delivered.
+func TestDrainThrottledQueueStillAgesOut(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	recover := alertReqAt("rule", now)
+	recover.Transition = wire.TransitionRecover
+	throttled := true
+	var got []string
+	c, st := drainAgainst(t, &now, []wire.AlertRequest{alertReqAt("rule", now), recover},
+		func(w http.ResponseWriter, r *http.Request) {
+			if throttled {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			var req wire.AlertRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			got = append(got, req.Transition)
+			_ = json.NewEncoder(w).Encode(wire.AlertResponse{Delivered: 1})
+		})
+
+	_ = c.Drain(context.Background())
+	throttled = false
+	now = now.Add(alertStaleness + time.Minute)
+	if err := c.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if len(got) != 1 || got[0] != wire.TransitionRecover {
+		t.Errorf("delivered = %v, want only the recover", got)
+	}
+	if q := st.Get().Outbox; len(q) != 0 {
+		t.Errorf("outbox = %d, want empty", len(q))
 	}
 }
 

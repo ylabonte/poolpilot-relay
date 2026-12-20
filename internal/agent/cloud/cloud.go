@@ -103,6 +103,10 @@ type Client struct {
 	// time.Now; tests in this package (same package, not _test) override it
 	// directly rather than threading a parameter through every call site.
 	now func() time.Time
+	// alertsPausedUntil is when Drain may send again after a 429
+	// (alertThrottlePause). In memory only and unguarded: like popOutboxHead,
+	// it relies on the poller goroutine being the only one that drains.
+	alertsPausedUntil time.Time
 }
 
 // New builds a client around the shared state store.
@@ -1070,6 +1074,13 @@ func (c *Client) SendAlert(ctx context.Context, req wire.AlertRequest) error {
 // noisy.
 const alertStaleness = time.Hour
 
+// alertThrottlePause is how long Drain sends nothing after a 429 that did not
+// settle the head. A fixed pause instead of the Retry-After header: the
+// control plane's per-IP throttle refills within seconds, its hourly alert
+// budget sends no such header, and a poll (down to 3 s) or a burst of SendAlert
+// calls would otherwise repeat the refused request each time.
+const alertThrottlePause = 30 * time.Second
+
 // staleAlert reports whether head is older than alertStaleness as of now AND
 // eligible to be dropped at all. rest is every OTHER currently-queued entry
 // BEHIND head (i.e. s.Outbox[1:] at the call site) — needed only to decide
@@ -1113,9 +1124,13 @@ func lastQueuedEntryForRule(ruleID string, rest []wire.AlertRequest) bool {
 
 // Drain delivers queued alerts in order. Per entry: stale (an Enter/Renotify
 // older than alertStaleness by OccurredAt — Recover is exempt, see
-// staleAlert's doc) → drop unattempted; 2xx → delivered, remove; 429 → the
-// cloud deduped/rate-limited it, which is
-// delivered-equivalent, drop; 401/403 → treated like 5xx (keep the queue): a
+// staleAlert's doc) → drop unattempted; 2xx → delivered, remove; 429 with
+// the body cloudErrDuplicateAlert → the cloud recorded the same alert minutes
+// ago, so it is delivered, remove; any other 429 → keep the queue, send
+// nothing for alertThrottlePause and return ErrUnavailable (the per-IP
+// throttle and the hourly alert budget both refuse BEFORE the alert is
+// recorded or pushed, and an unknown or missing body is no proof that it was);
+// 401/403 → treated like 5xx (keep the queue): a
 // cloud-side auth hiccup — a token store restored from backup, a deploy race
 // — is not reliably permanent, and draining through it would destroy every
 // queued alert one by one; remaining 4xx → validation-rejected, drop + log;
@@ -1132,6 +1147,9 @@ func (c *Client) Drain(ctx context.Context) error {
 		if len(s.Outbox) == 0 || s.TunnelParked() {
 			return nil
 		}
+		if c.now().Before(c.alertsPausedUntil) {
+			return fmt.Errorf("%w: alerts delivery paused after HTTP 429 (queued=%d)", ErrUnavailable, len(s.Outbox))
+		}
 		head := s.Outbox[0]
 
 		if staleAlert(head, s.Outbox[1:], c.now()) {
@@ -1143,14 +1161,19 @@ func (c *Client) Drain(ctx context.Context) error {
 		}
 
 		var resp wire.AlertResponse
-		status, err := c.doJSON(ctx, http.MethodPost, s.Cloud.BaseURL+"/alerts", s.Cloud.FrpcToken, head, &resp)
+		status, errCode, err := c.doJSONErrCode(ctx, http.MethodPost, s.Cloud.BaseURL+"/alerts", s.Cloud.FrpcToken, head, &resp)
 		if err != nil || status >= 500 || status == http.StatusUnauthorized || status == http.StatusForbidden {
 			return fmt.Errorf("%w: alerts delivery (queued=%d, status=%d)", ErrUnavailable, len(s.Outbox), status)
 		}
-		if status >= 400 && status != http.StatusTooManyRequests {
+		duplicate := status == http.StatusTooManyRequests && errCode == cloudErrDuplicateAlert
+		if status == http.StatusTooManyRequests && !duplicate {
+			c.alertsPausedUntil = c.now().Add(alertThrottlePause)
+			return fmt.Errorf("%w: alerts delivery throttled (queued=%d, status=429, error=%q)", ErrUnavailable, len(s.Outbox), errCode)
+		}
+		if status >= 400 && !duplicate {
 			slog.Warn("dropping undeliverable alert", "status", status, "rule", head.RuleID, "transition", head.Transition)
 		}
-		// Delivered, deduped (429), or permanently rejected — pop the head.
+		// Delivered, already recorded (duplicate), or permanently rejected — pop the head.
 		if err := c.popOutboxHead(); err != nil {
 			return err
 		}
@@ -1174,6 +1197,10 @@ func (c *Client) popOutboxHead() error {
 // household's live-app-bearer cap (poolpilot-cloud internal/api: add-device,
 // redeem-voucher and, since poolpilot-cloud#278, /device-vouchers).
 const cloudErrTooManyActiveBearers = "too many active bearers"
+
+// cloudErrDuplicateAlert is the control plane's error literal for the one 429
+// on POST /alerts that means "already recorded" (see wire.AlertRequest).
+const cloudErrDuplicateAlert = "duplicate alert"
 
 // maxErrorBodyBytes caps how much of a control-plane ERROR body is read: an
 // error body is a one-field {"error": "..."} object, so anything bigger is not
