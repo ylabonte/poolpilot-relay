@@ -16,17 +16,6 @@ import "github.com/ylabonte/poolpilot-relay/bands"
 // matches exactly one label.
 const APISubdomainSuffix = "-api"
 
-// CtrlProxyPrefix names a controller's cloud-terminated http frp proxy:
-// "ctrl-<GUID>". Relays up to v0.12.x register it; later relays register only
-// the E2E proxies below. The cloud's internal/frpplugin still reads it to
-// check an http NewProxy's name (expectedProxyName).
-//
-// Deprecated: no current relay registers this proxy. It is kept for the cloud,
-// which still accepts http proxies from relays up to v0.12.x in the field.
-// Remove it only once the cloud no longer references it, i.e. after it refuses
-// http proxies and drops that code (poolpilot-cloud#293).
-const CtrlProxyPrefix = "ctrl-"
-
 // E2ESubdomainSuffix and APIE2ESubdomainSuffix build the end-to-end encrypted
 // remote vhosts (poolpilot-relay#80): "<guid>-e2e.<subdomain host>" for the
 // controller plane and "<guid>-api-e2e.<subdomain host>" for the tunneled LAN
@@ -49,7 +38,7 @@ const (
 // only proxies a current relay registers. What the cloud's frps plugin
 // authorizes is the subdomain; the names have to be unique per relay and
 // distinct from the "ctrl-<GUID>" / "api-<GUID>" http proxies that relays up
-// to v0.12.x register (see CtrlProxyPrefix).
+// to v0.12.x register; the cloud refuses those (poolpilot-cloud#297).
 const (
 	E2ECtrlProxyPrefix = "e2e-"
 	E2EAPIProxyPrefix  = "e2eapi-"
@@ -178,9 +167,10 @@ type ControllerConfig struct {
 
 // ControllerConfigResponse carries the cloud-assigned identity.
 //
-// RemoteURL and RemoteAPIURL name the cloud-terminated hosts, which relays up
-// to v0.12.x serve. Current relays serve only the E2E pair below, but still
-// pass both through wherever this package carries them, until the control
+// RemoteURL and RemoteAPIURL name the cloud-terminated hosts of relays up to
+// v0.12.x. Nothing serves them any more: the cloud refuses those proxies
+// (poolpilot-cloud#297). Current relays serve only the E2E pair below, but
+// still pass both through wherever this package carries them, until the control
 // plane stops delivering them: app 1.2 requires the remote_url key here,
 // skips a controller with an empty remote_url when it joins a household
 // (GET /v1/controllers), and matches controllers on remote_api_url.
@@ -188,7 +178,7 @@ type ControllerConfigResponse struct {
 	GUID      string `json:"guid"`
 	RemoteURL string `json:"remote_url"`
 	// RemoteAPIURL is the relay's own LAN API at the cloud-terminated
-	// "<guid>-api.<host>", which relays up to v0.12.x serve with the same
+	// "<guid>-api.<host>", which relays up to v0.12.x served with the same
 	// pairing bearer (all /v1/* except /v1/pair, which stays LAN-only). Empty
 	// from pre-R5 control-planes — the agent then derives it locally from the
 	// GUID + subdomain host.
