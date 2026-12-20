@@ -916,6 +916,79 @@ func TestDrainWithAHeldAlert(t *testing.T) {
 	}
 }
 
+// TestDrainWithLostAnswers polls every 10 s against a cloud that records an
+// alert but loses the answer (lost), or cannot be reached (down): a held alert
+// may have reached the person after all. want is everything recorded, in order.
+func TestDrainWithLostAnswers(t *testing.T) {
+	const e, r = wire.TransitionEnter, wire.TransitionRecover
+	for name, tc := range map[string]struct {
+		raise map[int]string
+		lost  int    // the answer to what arrives in this second is lost
+		down  [2]int // from, to
+		until int
+		want  []string
+	}{
+		"all-clear after a lost alarm": {
+			raise: map[int]string{0: e, 310: r, 400: e, 500: r}, lost: 400, until: 1500,
+			want: []string{e, r, e, r}},
+		"all-clear after a lost alarm and an outage": {
+			raise: map[int]string{0: e, 310: r, 400: e, 1000: r}, lost: 400, down: [2]int{420, 1100}, until: 2000,
+			want: []string{e, r, e, e, r}},
+		"alarm after a lost all-clear": {
+			raise: map[int]string{0: e, 30: r, 60: e}, lost: 30, until: 1000,
+			want: []string{e, r, e}},
+		"flapping that ended on the last word": {
+			raise: map[int]string{0: e, 30: r, 60: e, 90: r, 120: e, 150: r}, lost: -1, until: 1000,
+			want: []string{e, r}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+			now, second := start, 0
+			arrived := map[string]time.Time{}
+			var got []string
+			var mu sync.Mutex // an aborted answer does not order handler and loop
+			c, st := drainAgainst(t, &now, nil, func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if second >= tc.down[0] && second < tc.down[1] {
+					panic(http.ErrAbortHandler)
+				}
+				var a wire.AlertRequest
+				_ = json.NewDecoder(req.Body).Decode(&a)
+				if at, ok := arrived[a.Transition]; ok && now.Sub(at) < 5*time.Minute {
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"error":"duplicate alert"}`))
+					return
+				}
+				arrived[a.Transition] = now
+				got = append(got, a.Transition)
+				if second == tc.lost {
+					panic(http.ErrAbortHandler)
+				}
+				_ = json.NewEncoder(w).Encode(wire.AlertResponse{Delivered: 1})
+			})
+			for at := 0; at <= tc.until; at += 10 {
+				mu.Lock()
+				second, now = at, start.Add(time.Duration(at)*time.Second)
+				mu.Unlock()
+				if transition, ok := tc.raise[at]; ok {
+					_ = c.SendAlert(context.Background(), alertOf("g1", "ph", transition, now))
+				} else {
+					_ = c.Drain(context.Background())
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("recorded = %v, want %v", got, tc.want)
+			}
+			if q := st.Get().Outbox; len(q) != 0 {
+				t.Errorf("outbox = %+v, want empty", q)
+			}
+		})
+	}
+}
+
 // TestDrainReportsANewEpisodeAfterADroppedHeldOne: only the alarm the cloud
 // held may vanish with its all-clear, not a later one queued in an outage.
 func TestDrainReportsANewEpisodeAfterADroppedHeldOne(t *testing.T) {

@@ -1090,11 +1090,14 @@ type toldAlert struct {
 	alert wire.AlertRequest
 	at    time.Time
 	// held is the rule's alert the cloud called a duplicate although alert says
-	// something else (zero: none). An alert of its transition and severity waits
-	// until at+alertDuplicateWindow. Normally the cloud means one it got BEFORE
-	// alert; after a lost response it can be held itself, which is then told
-	// twice.
+	// something else (zero: none). It waits until at+alertDuplicateWindow.
+	// Normally the cloud means one it got BEFORE alert, so the person has not
+	// heard held; with unsure, the cloud may mean held itself.
 	held wire.AlertRequest
+	// unsure: since alert, a request of this rule got no answer, so the person
+	// may have heard more than alert. Then the whole rule waits while an alert
+	// is held, and nothing is dropped as already over.
+	unsure bool
 }
 
 // sameNews reports whether a and b leave the person with the same last word:
@@ -1141,6 +1144,9 @@ func staleAlert(a wire.AlertRequest, now time.Time) bool {
 // the last the person heard. Neither is news any more.
 func (c *Client) heldAndOver(q []wire.AlertRequest, i int) bool {
 	a, last := q[i], c.told[sourceOf(q[i])]
+	if last.unsure {
+		return false
+	}
 	if a.Transition == wire.TransitionRecover {
 		return last.alert.Transition == wire.TransitionRecover && slices.Contains(q[:i], last.held)
 	}
@@ -1195,7 +1201,7 @@ func (c *Client) nextAlert(q []wire.AlertRequest) (next wire.AlertRequest, ok bo
 		}
 		seen[src] = true
 		last := c.told[src]
-		if a.Transition == last.held.Transition && a.Severity == last.held.Severity && c.now().Before(last.at.Add(alertDuplicateWindow)) {
+		if last.held != (wire.AlertRequest{}) && (last.unsure || a == last.held) && c.now().Before(last.at.Add(alertDuplicateWindow)) {
 			continue
 		}
 		if !ok || last.at.Before(nextAt) {
@@ -1216,11 +1222,13 @@ func (c *Client) nextAlert(q []wire.AlertRequest) (next wire.AlertRequest, ok bo
 //     something else (alarm, all-clear, alarm again), the person would be left
 //     with that: keep it and send it again once the window has passed. Other
 //     rules go on meanwhile. A worse alarm does not wait, and an alarm that
-//     is over by then is dropped (heldAndOver). After a restart the last alert
-//     is unknown, and a duplicate counts as delivered. One gap is left: if the
-//     response to an all-clear is lost and the alarm returns within the window,
-//     the relay takes the duplicate for the alarm it told, and the person is
-//     left with the all-clear until the next reminder.
+//     is over by then is dropped (heldAndOver), unless a request of the rule
+//     got no answer (toldAlert.unsure). After a restart the last alert is
+//     unknown, and a duplicate counts as delivered. One gap is left: if the
+//     response to an all-clear is lost and the alarm returns within the window
+//     and before the all-clear is retried, the relay takes the duplicate for
+//     the alarm it told, and the person is left with the all-clear until the
+//     next reminder.
 //   - any other 429 → keep the queue, send nothing for alertThrottlePause and
 //     return ErrUnavailable: the per-IP throttle and the hourly alert budget
 //     both refuse BEFORE the alert is recorded or pushed, and an unknown or
@@ -1257,6 +1265,10 @@ func (c *Client) Drain(ctx context.Context) error {
 		var resp wire.AlertResponse
 		status, errCode, err := c.doJSONErrCode(ctx, http.MethodPost, s.Cloud.BaseURL+"/alerts", s.Cloud.FrpcToken, next, &resp)
 		if err != nil || status >= 500 || status == http.StatusUnauthorized || status == http.StatusForbidden {
+			if last, known := c.told[sourceOf(next)]; known && (err != nil || status >= 500) {
+				last.unsure = true
+				c.told[sourceOf(next)] = last
+			}
 			return fmt.Errorf("%w: alerts delivery (queued=%d, status=%d)", ErrUnavailable, len(queued), status)
 		}
 		duplicate := status == http.StatusTooManyRequests && errCode == cloudErrDuplicateAlert
